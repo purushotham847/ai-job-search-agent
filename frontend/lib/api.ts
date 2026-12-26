@@ -87,6 +87,31 @@ export function statusBadge(status: string): string {
   return map[status] || "bg-slate-800 text-slate-300 border-slate-700";
 }
 
+export function tierBadge(tier: number | null | undefined): { label: string; className: string } {
+  if (tier === 1) {
+    return {
+      label: "P1 · Bengaluru",
+      className: "bg-emerald-950/80 text-emerald-200 border-emerald-700",
+    };
+  }
+  if (tier === 2) {
+    return {
+      label: "P2 · Remote",
+      className: "bg-sky-950/80 text-sky-200 border-sky-700",
+    };
+  }
+  if (tier === 3) {
+    return {
+      label: "P3 · India",
+      className: "bg-amber-950/80 text-amber-200 border-amber-700",
+    };
+  }
+  return {
+    label: "Excluded",
+    className: "bg-rose-950/70 text-rose-300 border-rose-800",
+  };
+}
+
 export interface Job {
   id: number;
   company: string;
@@ -101,6 +126,8 @@ export interface Job {
   matched_skills: string[];
   missing_skills: string[];
   scoring_mode: string;
+  location_tier?: number;
+  location_reason?: string;
   status: string;
   discovered_at: string;
   updated_at: string;
@@ -135,6 +162,8 @@ export interface ApplicationItem {
   match_score: number | null;
   matched_skills: string[];
   missing_skills: string[];
+  location_tier?: number;
+  location_reason?: string;
   status: string;
   resume_version: number;
   resume_path: string;
@@ -142,6 +171,7 @@ export interface ApplicationItem {
   tailored_summary: string;
   tailored_bullets: string[];
   cover_letter_text: string;
+  grounding_warnings?: string[];
   confirmation_ref: string;
   evidence_path: string;
   applied_at: string | null;

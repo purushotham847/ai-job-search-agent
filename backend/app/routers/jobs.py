@@ -16,6 +16,8 @@ from app.models.schemas import (
 )
 from app.routers.profile import _llm_cfg, fetch_profile_dict
 from app.services.auto_discover import (
+    AUTO_SOURCE_LABELS,
+    CURATED_PUBLIC_ATS_BOARDS,
     build_search_queries,
     discover_jobs_from_resume,
     matches_resume_relevance,
@@ -27,7 +29,14 @@ from app.services.ollama import score_job
 router = APIRouter(prefix="/api", tags=["jobs"])
 
 
+def _dedup_key(company: str, title: str) -> str:
+    import re
+    norm = lambda s: re.sub(r"[^a-z0-9]+", "", s.lower())
+    return f"{norm(company)}::{norm(title)}"
+
+
 def serialize_job(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "company": row["company"],
@@ -42,6 +51,8 @@ def serialize_job(row: sqlite3.Row) -> dict[str, Any]:
         "matched_skills": loads_json(row["matched_skills_json"], []),
         "missing_skills": loads_json(row["missing_skills_json"], []),
         "scoring_mode": row["scoring_mode"],
+        "location_tier": row["location_tier"] if "location_tier" in keys else 2,
+        "location_reason": row["location_reason"] if "location_reason" in keys else "",
         "status": row["status"],
         "discovered_at": row["discovered_at"],
         "updated_at": row["updated_at"],
@@ -57,13 +68,16 @@ async def _score_and_persist(job_id: int) -> dict[str, Any]:
         profile = fetch_profile_dict(conn)
         llm = _llm_cfg(conn)
 
+    policy = normalize_location_policy((profile.get("preferences") or {}).get("location_policy"))
+    loc_check = evaluate_location_match(job, policy)
     result = await score_job(profile, job, **llm)
     with db_session() as conn:
         conn.execute(
             """
             UPDATE jobs
             SET match_score = ?, match_summary = ?, matched_skills_json = ?,
-                missing_skills_json = ?, scoring_mode = ?, updated_at = ?
+                missing_skills_json = ?, scoring_mode = ?,
+                location_tier = ?, location_reason = ?, updated_at = ?
             WHERE id = ?
             """,
             (
@@ -72,6 +86,8 @@ async def _score_and_persist(job_id: int) -> dict[str, Any]:
                 json.dumps(result["matched_skills"]),
                 json.dumps(result["missing_skills"]),
                 result["scoring_mode"],
+                result.get("location_tier", loc_check.get("priority_tier", 2)),
+                result.get("location_reason", loc_check.get("reason", "")),
                 utc_now(),
                 job_id,
             ),
@@ -84,6 +100,7 @@ async def _score_and_persist(job_id: int) -> dict[str, Any]:
 def list_jobs(
     status: str = Query(default=""),
     min_score: int = Query(default=0, ge=0, le=100),
+    tier: int = Query(default=0, ge=0, le=3),
     search: str = Query(default=""),
     limit: int = Query(default=200, ge=1, le=500),
 ) -> list[dict[str, Any]]:
@@ -95,6 +112,9 @@ def list_jobs(
     if min_score > 0:
         clauses.append("COALESCE(match_score, 0) >= ?")
         params.append(min_score)
+    if tier > 0:
+        clauses.append("location_tier = ?")
+        params.append(tier)
     if search.strip():
         like = f"%{search.strip()}%"
         clauses.append("(company LIKE ? OR title LIKE ? OR location LIKE ? OR description LIKE ?)")
@@ -105,12 +125,70 @@ def list_jobs(
             f"""
             SELECT * FROM jobs
             {where}
-            ORDER BY COALESCE(match_score, -1) DESC, discovered_at DESC
+            ORDER BY CASE WHEN location_tier = 0 THEN 9 ELSE COALESCE(location_tier, 2) END ASC,
+                     COALESCE(match_score, -1) DESC,
+                     discovered_at DESC
             LIMIT ?
             """,
             (*params, limit),
         ).fetchall()
         return [serialize_job(r) for r in rows]
+
+
+@router.post("/jobs/refilter")
+def refilter_existing_jobs(remove_ineligible: bool = Query(default=True)) -> dict[str, Any]:
+    """Re-apply the 3-tier Bengaluru / Remote / India location policy to all saved jobs."""
+    updated = 0
+    removed = 0
+    kept = 0
+    tier_counts = {1: 0, 2: 0, 3: 0, 0: 0}
+    now = utc_now()
+
+    with db_session() as conn:
+        profile = fetch_profile_dict(conn)
+        policy = normalize_location_policy((profile.get("preferences") or {}).get("location_policy"))
+        rows = conn.execute(
+            """
+            SELECT j.*, (SELECT COUNT(*) FROM applications a WHERE a.job_id = j.id) AS app_count
+            FROM jobs j
+            """
+        ).fetchall()
+        for row in rows:
+            job = serialize_job(row)
+            loc_check = evaluate_location_match(job, policy)
+            tier = loc_check.get("priority_tier", 0)
+            tier_counts[tier] = tier_counts.get(tier, 0) + 1
+            if not loc_check["matches"] and remove_ineligible and row["status"] == "new" and row["app_count"] == 0:
+                conn.execute("DELETE FROM jobs WHERE id = ?", (row["id"],))
+                removed += 1
+                continue
+            work_mode = (
+                loc_check["detected_mode"]
+                if loc_check["detected_mode"] != "unknown"
+                else row["work_mode"]
+            )
+            conn.execute(
+                """
+                UPDATE jobs
+                SET location_tier = ?, location_reason = ?, work_mode = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (tier, loc_check["reason"], work_mode, now, row["id"]),
+            )
+            updated += 1
+            kept += 1
+
+    return {
+        "kept": kept,
+        "updated": updated,
+        "removed": removed,
+        "tier_counts": {
+            "p1_bengaluru": tier_counts.get(1, 0),
+            "p2_remote": tier_counts.get(2, 0),
+            "p3_india": tier_counts.get(3, 0),
+            "ineligible_retained": tier_counts.get(0, 0) - removed,
+        },
+    }
 
 
 @router.post("/jobs", status_code=201)
@@ -309,14 +387,8 @@ def search_preview() -> dict[str, Any]:
         "target_locations": profile.get("target_locations", ""),
         "location_policy": policy,
         "has_resume": bool(profile.get("master_resume_text", "").strip() or profile.get("skills")),
-        "auto_sources": [
-            "Remotive",
-            "Jobicy",
-            "Arbeitnow",
-            "RemoteOK",
-            "Himalayas",
-            "We Work Remotely RSS",
-        ],
+        "auto_sources": AUTO_SOURCE_LABELS,
+        "total_auto_sources": 9 + len(CURATED_PUBLIC_ATS_BOARDS),
         "custom_sources": custom_sources,
     }
 
@@ -327,12 +399,18 @@ async def run_discovery_job(run_id: int) -> None:
     total_fetched = 0
     filtered_location = 0
     filtered_relevance = 0
+    filtered_dup = 0
+    tier_counts = {1: 0, 2: 0, 3: 0}
 
     with db_session() as conn:
         sources = [
             dict(r)
             for r in conn.execute("SELECT * FROM job_sources WHERE enabled = 1").fetchall()
         ]
+        existing_keys = {
+            _dedup_key(r["company"], r["title"])
+            for r in conn.execute("SELECT company, title FROM jobs").fetchall()
+        }
         auto_score = get_setting(conn, "auto_score_on_discover", "true").lower() == "true"
         profile = fetch_profile_dict(conn)
         llm = _llm_cfg(conn)
@@ -341,7 +419,7 @@ async def run_discovery_job(run_id: int) -> None:
     enforce_loc = policy["enforce_filter_on_discover"]
 
     def _ingest_items(items: list[dict[str, Any]]) -> tuple[int, int, int]:
-        nonlocal filtered_location, filtered_relevance
+        nonlocal filtered_location, filtered_relevance, filtered_dup
         inserted_here = 0
         skipped_loc = 0
         skipped_rel = 0
@@ -358,17 +436,22 @@ async def run_discovery_job(run_id: int) -> None:
                     filtered_relevance += 1
                     skipped_rel += 1
                     continue
+                dkey = _dedup_key(item["company"], item["title"])
+                if dkey in existing_keys:
+                    filtered_dup += 1
+                    continue
                 work_mode = (
                     loc_check["detected_mode"]
                     if loc_check["detected_mode"] != "unknown"
                     else item["work_mode"]
                 )
+                tier = int(loc_check.get("priority_tier") or 2)
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO jobs
                     (company, title, location, work_mode, source, source_url,
-                     description, status, discovered_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)
+                     description, location_tier, location_reason, status, discovered_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)
                     """,
                     (
                         item["company"],
@@ -378,22 +461,26 @@ async def run_discovery_job(run_id: int) -> None:
                         item["source"],
                         item["source_url"],
                         item["description"],
+                        tier,
+                        loc_check.get("reason", ""),
                         now,
                         now,
                     ),
                 )
                 if cur.rowcount > 0:
+                    existing_keys.add(dkey)
                     new_job_ids.append(cur.lastrowid)
+                    tier_counts[tier] = tier_counts.get(tier, 0) + 1
                     inserted_here += 1
         return inserted_here, skipped_loc, skipped_rel
 
-    # 1. Always run zero-config resume-driven discovery across free public job APIs.
+    # 1. Zero-config resume-driven discovery across 9 feeds + 29 verified public ATS boards.
     auto_items, queries, auto_errors, _ = await discover_jobs_from_resume(profile)
     total_fetched += len(auto_items)
     errors.extend(auto_errors)
     _ingest_items(auto_items)
 
-    # 2. Also include any optional custom ATS/RSS boards configured in Settings.
+    # 2. Plus any optional custom ATS/RSS boards configured in Settings.
     for src in sources:
         try:
             items = await fetch_source(src)
@@ -418,7 +505,7 @@ async def run_discovery_job(run_id: int) -> None:
                 )
 
     if auto_score and new_job_ids:
-        for job_id in new_job_ids[:60]:
+        for job_id in new_job_ids[:100]:
             with db_session() as conn:
                 row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
                 if not row:
@@ -446,8 +533,10 @@ async def run_discovery_job(run_id: int) -> None:
 
     status = "completed" if not errors else ("completed_with_errors" if total_fetched > 0 else "failed")
     summary = (
-        f"Queries [{', '.join(queries)}]: {len(new_job_ids)} new matching job(s) "
-        f"({filtered_location} outside location, {filtered_relevance} low relevance, {total_fetched} scanned)."
+        f"Found {len(new_job_ids)} new job(s) "
+        f"[P1 BLR: {tier_counts.get(1, 0)}, P2 Remote: {tier_counts.get(2, 0)}, P3 India: {tier_counts.get(3, 0)}] "
+        f"from {total_fetched} scanned ({filtered_location} location, {filtered_relevance} relevance, {filtered_dup} dup). "
+        f"Queries: [{', '.join(queries)}]."
     )
     with db_session() as conn:
         conn.execute(
@@ -468,12 +557,13 @@ def trigger_discovery(background_tasks: BackgroundTasks) -> dict[str, Any]:
         custom_count = conn.execute(
             "SELECT COUNT(*) FROM job_sources WHERE enabled = 1"
         ).fetchone()[0]
+        total_sources = custom_count + 9 + len(CURATED_PUBLIC_ATS_BOARDS)
         cur = conn.execute(
             """
             INSERT INTO agent_runs (run_type, status, items_processed, summary, started_at)
             VALUES ('discovery', 'running', 0, ?, ?)
             """,
-            (f"Searching public job feeds using resume queries: {', '.join(queries)}...", utc_now()),
+            (f"Scanning {total_sources} free sources using resume queries: {', '.join(queries)}...", utc_now()),
         )
         run_id = cur.lastrowid
 
@@ -482,5 +572,5 @@ def trigger_discovery(background_tasks: BackgroundTasks) -> dict[str, Any]:
         "run_id": run_id,
         "status": "running",
         "queries": queries,
-        "sources": custom_count + 6,
+        "sources": total_sources,
     }

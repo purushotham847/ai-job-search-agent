@@ -257,6 +257,17 @@ export default function ApplicationDetailPage() {
         </div>
       )}
 
+      {app.grounding_warnings && app.grounding_warnings.length > 0 && (
+        <div className="rounded-lg border border-amber-700/70 bg-amber-950/40 p-3 text-xs text-amber-200 space-y-1">
+          <p className="font-semibold">Fact-Check Critic Warnings (review before submitting)</p>
+          <ul className="list-disc pl-4 space-y-0.5 text-amber-100/90">
+            {app.grounding_warnings.map((w, idx) => (
+              <li key={idx}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 space-y-6">
           <div className="card space-y-4">

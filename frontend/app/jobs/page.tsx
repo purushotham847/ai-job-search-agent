@@ -5,20 +5,23 @@ import { useCallback, useEffect, useState } from "react";
 import {
   Check,
   ExternalLink,
+  Filter,
   Link2,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
+  Wand2,
   X,
 } from "lucide-react";
-import { AgentRun, apiFetch, Job, scoreColor, statusBadge } from "@/lib/api";
+import { AgentRun, apiFetch, Job, scoreColor, statusBadge, tierBadge } from "@/lib/api";
 
 interface SearchPreview {
   queries: string[];
   target_locations: string;
   has_resume: boolean;
   auto_sources: string[];
+  total_auto_sources?: number;
   custom_sources: number;
 }
 
@@ -27,12 +30,15 @@ export default function JobsPage() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [preview, setPreview] = useState<SearchPreview | null>(null);
   const [statusFilter, setStatusFilter] = useState("");
+  const [tierFilter, setTierFilter] = useState(0);
   const [search, setSearch] = useState("");
   const [minScore, setMinScore] = useState(0);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [discovering, setDiscovering] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const [refiltering, setRefiltering] = useState(false);
 
   const [showAdd, setShowAdd] = useState(false);
   const [importUrl, setImportUrl] = useState("");
@@ -51,6 +57,7 @@ export default function JobsPage() {
       const qs = new URLSearchParams();
       if (statusFilter) qs.set("status", statusFilter);
       if (minScore > 0) qs.set("min_score", String(minScore));
+      if (tierFilter > 0) qs.set("tier", String(tierFilter));
       if (search.trim()) qs.set("search", search.trim());
       const data = await apiFetch<Job[]>(`/api/jobs?${qs.toString()}`);
       setJobs(data);
@@ -59,7 +66,7 @@ export default function JobsPage() {
     } finally {
       setLoading(false);
     }
-  }, [statusFilter, minScore, search]);
+  }, [statusFilter, minScore, tierFilter, search]);
 
   useEffect(() => {
     loadJobs();
@@ -80,8 +87,8 @@ export default function JobsPage() {
       setMessage(
         `Searching ${res.sources} public feeds using your resume keywords (${res.queries.join(", ")})...`
       );
-      // Poll agent run until finished (up to ~60s)
-      for (let i = 0; i < 20; i++) {
+      // Poll agent run until finished (up to ~120s for 38 feeds + ATS boards)
+      for (let i = 0; i < 40; i++) {
         await new Promise((r) => setTimeout(r, 3000));
         const runs = await apiFetch<AgentRun[]>("/api/runs");
         const current = runs.find((r) => r.id === res.run_id);
@@ -98,6 +105,56 @@ export default function JobsPage() {
       setError(e instanceof Error ? e.message : "Discovery failed");
     } finally {
       setDiscovering(false);
+    }
+  };
+
+  const handleRefilter = async () => {
+    setRefiltering(true);
+    setError("");
+    setMessage("");
+    try {
+      const res = await apiFetch<{
+        kept: number;
+        removed: number;
+        tier_counts: { p1_bengaluru: number; p2_remote: number; p3_india: number };
+      }>("/api/jobs/refilter?remove_ineligible=true", { method: "POST" });
+      setMessage(
+        `Re-filtered queue: ${res.removed} ineligible removed, ${res.kept} kept ` +
+          `(P1 Bengaluru: ${res.tier_counts.p1_bengaluru}, P2 Remote: ${res.tier_counts.p2_remote}, P3 India: ${res.tier_counts.p3_india}).`
+      );
+      await loadJobs();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Re-filter failed");
+    } finally {
+      setRefiltering(false);
+    }
+  };
+
+  const handleBatchPrepare = async () => {
+    setPreparing(true);
+    setError("");
+    setMessage("");
+    try {
+      const res = await apiFetch<{ prepared_count: number; total_warnings: number }>(
+        "/api/applications/batch-prepare",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            top_n: 5,
+            min_score: minScore,
+            tier_filter: tierFilter,
+          }),
+        }
+      );
+      setMessage(
+        `Auto-prepared ${res.prepared_count} top application(s) with tailored PDFs & Q&A Bank answers ` +
+          `(${res.total_warnings} grounding warning(s)). Open Applications to review & run Smart Auto-Fill Queue.`
+      );
+      await loadJobs();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Batch prepare failed");
+    } finally {
+      setPreparing(false);
     }
   };
 
@@ -175,6 +232,12 @@ export default function JobsPage() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
+          <button onClick={handleRefilter} disabled={refiltering} className="btn-secondary" title="Re-apply 3-tier location filter and drop ineligible new jobs">
+            <Filter className="h-4 w-4" /> {refiltering ? "Filtering..." : "Re-filter Queue"}
+          </button>
+          <button onClick={handleBatchPrepare} disabled={preparing} className="btn-secondary" title="Tailor PDFs, fact-check, and queue top 5 matching jobs">
+            <Wand2 className="h-4 w-4" /> {preparing ? "Preparing..." : "Auto-Prepare Top 5"}
+          </button>
           <button onClick={() => setShowAdd((v) => !v)} className="btn-secondary">
             <Plus className="h-4 w-4" /> Add Manually
           </button>
@@ -304,7 +367,17 @@ export default function JobsPage() {
           />
         </div>
         <select
-          className="input sm:w-40"
+          className="input sm:w-44"
+          value={tierFilter}
+          onChange={(e) => setTierFilter(Number(e.target.value))}
+        >
+          <option value={0}>All priorities</option>
+          <option value={1}>P1 · Bengaluru</option>
+          <option value={2}>P2 · Remote (Global/IN)</option>
+          <option value={3}>P3 · Other India</option>
+        </select>
+        <select
+          className="input sm:w-36"
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
         >
@@ -343,6 +416,14 @@ export default function JobsPage() {
                 <div className="space-y-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-base font-semibold text-white">{job.title}</h3>
+                    {(() => {
+                      const tb = tierBadge(job.location_tier);
+                      return (
+                        <span className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${tb.className}`}>
+                          {tb.label}
+                        </span>
+                      );
+                    })()}
                     <span className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${scoreColor(job.match_score)}`}>
                       {job.match_score != null ? `${job.match_score}% match` : "Unscored"}
                     </span>

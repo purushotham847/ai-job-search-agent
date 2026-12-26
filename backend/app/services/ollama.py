@@ -179,13 +179,21 @@ def heuristic_score(profile: dict[str, Any], job: dict[str, Any]) -> dict[str, A
 
     policy = (profile.get("preferences") or {}).get("location_policy")
     loc_check = evaluate_location_match(job, policy)
-    loc_adjust = 5 if loc_check["matches"] else -20
+    tier = loc_check.get("priority_tier", 0)
+    if not loc_check["matches"]:
+        loc_adjust = -30
+    elif tier == 1:
+        loc_adjust = 18  # Priority 1: Bengaluru onsite/hybrid boost
+    elif tier == 2:
+        loc_adjust = 10  # Priority 2: Worldwide / India-eligible remote
+    else:
+        loc_adjust = 3   # Priority 3: Other India cities
 
-    score = int(min(100, max(5, round(skill_ratio * 60 + role_bonus + 15 + loc_adjust))))
+    score = int(min(100, max(5, round(skill_ratio * 55 + role_bonus + 10 + loc_adjust))))
     summary = (
         f"Heuristic match: {len(matched)} overlapping skill(s)"
         + (f", {len(missing)} gap(s). " if missing else ". ")
-        + f"Location: {loc_check['reason']}."
+        + f"{loc_check['reason']}."
     )
     return {
         "match_score": score,
@@ -193,6 +201,8 @@ def heuristic_score(profile: dict[str, Any], job: dict[str, Any]) -> dict[str, A
         "matched_skills": matched[:12],
         "missing_skills": missing[:8],
         "scoring_mode": "heuristic",
+        "location_tier": tier,
+        "location_reason": loc_check["reason"],
     }
 
 
@@ -440,3 +450,45 @@ async def draft_answers(
                 }
             )
     return results
+
+
+def verify_grounded_tailoring(profile: dict[str, Any], tailored: dict[str, Any]) -> list[str]:
+    """Critic safeguard: flag any tech skill or numeric claim absent from the candidate's real resume."""
+    from app.services.resume_parser import SKILL_CATALOG
+
+    source_text = " ".join(
+        [
+            str(profile.get("headline") or ""),
+            str(profile.get("summary") or ""),
+            str(profile.get("master_resume_text") or ""),
+            " ".join(profile.get("skills") or []),
+        ]
+    ).lower()
+    draft_text = " ".join(
+        [
+            str(tailored.get("tailored_summary") or ""),
+            " ".join(tailored.get("tailored_bullets") or []),
+            str(tailored.get("cover_letter_text") or ""),
+        ]
+    )
+    draft_lower = draft_text.lower()
+    warnings: list[str] = []
+
+    if not source_text.strip():
+        warnings.append("Master resume is empty — review all tailored text carefully.")
+        return warnings
+
+    for skill in SKILL_CATALOG:
+        pat = rf"(?<![a-zA-Z0-9]){re.escape(skill.lower())}(?![a-zA-Z0-9])"
+        if re.search(pat, draft_lower) and not re.search(pat, source_text):
+            warnings.append(f"Mentions '{skill}', which was not found in your master resume.")
+
+    # Catch unverified percentage/year claims introduced by an LLM
+    # Note: '%' is non-word, so \b must only wrap 'years?' rather than follow '%'.
+    for m in re.finditer(r"(?<![a-zA-Z0-9])(\d+(?:\.\d+)?%|\d+\+?\s*years?\b)", draft_lower):
+        token = m.group(1)
+        if token not in source_text:
+            warnings.append(f"Verify claim '{token}' — not seen verbatim in master resume.")
+
+    return list(dict.fromkeys(warnings))[:8]
+

@@ -112,6 +112,18 @@ class DraftAnswersRequest(BaseModel):
     questions: List[str] = Field(min_length=1)
 
 
+class BatchPrepareRequest(BaseModel):
+    job_ids: List[int] = Field(default_factory=list)
+    top_n: int = Field(default=5, ge=1, le=20)
+    min_score: int = Field(default=0, ge=0, le=100)
+    tier_filter: int = Field(default=0, ge=0, le=3)
+
+
+class AssistQueueRequest(BaseModel):
+    application_ids: List[int] = Field(default_factory=list)
+    limit: int = Field(default=5, ge=1, le=15)
+
+
 class SettingsUpdate(BaseModel):
     ollama_base_url: Optional[str] = None
     ollama_model: Optional[str] = None

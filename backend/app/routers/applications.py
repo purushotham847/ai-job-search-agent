@@ -6,16 +6,22 @@ from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 
-from app.agent.playwright_assist import launch_assist_session
+from app.agent.playwright_assist import launch_assist_queue, launch_assist_session
 from app.db import db_session, get_setting, loads_json, utc_now
 from app.models.schemas import (
     ApplicationAnswerUpsert,
     ApplicationCreate,
     ApplicationUpdate,
+    AssistQueueRequest,
+    BatchPrepareRequest,
     DraftAnswersRequest,
 )
 from app.routers.profile import _llm_cfg, fetch_profile_dict
-from app.services.ollama import draft_answers, tailor_application_content
+from app.services.ollama import (
+    draft_answers,
+    tailor_application_content,
+    verify_grounded_tailoring,
+)
 from app.services.pdf import render_cover_letter_pdf, render_resume_pdf
 from app.services.storage import sanitize_slug, save_bytes
 
@@ -23,6 +29,7 @@ router = APIRouter(prefix="/api", tags=["applications"])
 
 
 def _serialize_app_row(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "job_id": row["job_id"],
@@ -37,6 +44,8 @@ def _serialize_app_row(row: sqlite3.Row) -> dict[str, Any]:
         "match_summary": row["match_summary"],
         "matched_skills": loads_json(row["matched_skills_json"], []),
         "missing_skills": loads_json(row["missing_skills_json"], []),
+        "location_tier": row["location_tier"] if "location_tier" in keys else 2,
+        "location_reason": row["location_reason"] if "location_reason" in keys else "",
         "status": row["status"],
         "resume_version": row["resume_version"],
         "resume_path": row["resume_path"],
@@ -44,6 +53,7 @@ def _serialize_app_row(row: sqlite3.Row) -> dict[str, Any]:
         "tailored_summary": row["tailored_summary"],
         "tailored_bullets": loads_json(row["tailored_bullets_json"], []),
         "cover_letter_text": row["cover_letter_text"],
+        "grounding_warnings": loads_json(row["grounding_warnings_json"], []) if "grounding_warnings_json" in keys else [],
         "confirmation_ref": row["confirmation_ref"],
         "evidence_path": row["evidence_path"],
         "applied_at": row["applied_at"],
@@ -58,7 +68,8 @@ def _fetch_app_full(conn: sqlite3.Connection, app_id: int) -> dict[str, Any]:
         """
         SELECT a.*, j.company, j.title, j.location, j.work_mode, j.source,
                j.source_url, j.description, j.match_score, j.match_summary,
-               j.matched_skills_json, j.missing_skills_json
+               j.matched_skills_json, j.missing_skills_json,
+               j.location_tier, j.location_reason
         FROM applications a
         JOIN jobs j ON j.id = a.job_id
         WHERE a.id = ?
@@ -94,11 +105,13 @@ def list_applications(status: str = Query(default="")) -> list[dict[str, Any]]:
             f"""
             SELECT a.*, j.company, j.title, j.location, j.work_mode, j.source,
                    j.source_url, j.description, j.match_score, j.match_summary,
-                   j.matched_skills_json, j.missing_skills_json
+                   j.matched_skills_json, j.missing_skills_json,
+                   j.location_tier, j.location_reason
             FROM applications a
             JOIN jobs j ON j.id = a.job_id
             {where}
-            ORDER BY a.updated_at DESC
+            ORDER BY CASE WHEN j.location_tier = 0 THEN 9 ELSE COALESCE(j.location_tier, 2) END ASC,
+                     a.updated_at DESC
             """,
             params,
         ).fetchall()
@@ -198,14 +211,16 @@ def delete_application(app_id: int) -> dict[str, bool]:
     return {"deleted": True}
 
 
-@router.post("/applications/{app_id}/tailor")
-async def tailor_application(app_id: int) -> dict[str, Any]:
+async def _tailor_single_app(app_id: int) -> tuple[dict[str, Any], str, list[str]]:
     with db_session() as conn:
         app_full = _fetch_app_full(conn, app_id)
         profile = fetch_profile_dict(conn)
+        qa_bank = [dict(r) for r in conn.execute("SELECT * FROM qa_bank").fetchall()]
         llm = _llm_cfg(conn)
 
     tailored = await tailor_application_content(profile, app_full, **llm)
+    warnings = verify_grounded_tailoring(profile, tailored)
+
     contact_parts = [
         p
         for p in [
@@ -253,7 +268,7 @@ async def tailor_application(app_id: int) -> dict[str, Any]:
             UPDATE applications
             SET resume_version = ?, resume_path = ?, cover_letter_path = ?,
                 tailored_summary = ?, tailored_bullets_json = ?, cover_letter_text = ?,
-                status = ?, updated_at = ?
+                grounding_warnings_json = ?, status = ?, updated_at = ?
             WHERE id = ?
             """,
             (
@@ -263,23 +278,177 @@ async def tailor_application(app_id: int) -> dict[str, Any]:
                 tailored["tailored_summary"],
                 json.dumps(tailored["tailored_bullets"]),
                 tailored["cover_letter_text"],
+                json.dumps(warnings),
                 new_status,
                 now,
                 app_id,
             ),
         )
+        # Seed reusable Q&A Bank answers into this application if none are saved yet
+        existing_ans_cnt = conn.execute(
+            "SELECT COUNT(*) FROM application_answers WHERE application_id = ?", (app_id,)
+        ).fetchone()[0]
+        if existing_ans_cnt == 0 and qa_bank:
+            for qa in qa_bank[:10]:
+                conn.execute(
+                    """
+                    INSERT INTO application_answers
+                    (application_id, question_text, answer_text, source, created_at, updated_at)
+                    VALUES (?, ?, ?, 'bank', ?, ?)
+                    """,
+                    (app_id, qa["question_text"], qa["answer_text"], now, now),
+                )
         if new_status != old_status:
+            warn_note = f" ({len(warnings)} grounding warning(s))" if warnings else " (grounded ✓)"
             conn.execute(
                 """
                 INSERT INTO status_history (application_id, old_status, new_status, note, changed_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (app_id, old_status, new_status, f"Generated v{next_ver} documents ({tailored['mode']})", now),
+                (
+                    app_id,
+                    old_status,
+                    new_status,
+                    f"Prepared v{next_ver} documents ({tailored['mode']}){warn_note}",
+                    now,
+                ),
             )
-        return {
-            "application": _fetch_app_full(conn, app_id),
-            "generation_mode": tailored["mode"],
-        }
+        return _fetch_app_full(conn, app_id), tailored["mode"], warnings
+
+
+@router.post("/applications/batch-prepare")
+async def batch_prepare_applications(payload: BatchPrepareRequest) -> dict[str, Any]:
+    """Automatically create, tailor, fact-check, and queue top matching jobs for review/apply."""
+    now = utc_now()
+    with db_session() as conn:
+        if payload.job_ids:
+            placeholders = ",".join("?" for _ in payload.job_ids)
+            jobs = conn.execute(
+                f"SELECT * FROM jobs WHERE id IN ({placeholders})",
+                tuple(payload.job_ids),
+            ).fetchall()
+        else:
+            clauses = ["status = 'new'"]
+            params: list[Any] = []
+            if payload.min_score > 0:
+                clauses.append("COALESCE(match_score, 0) >= ?")
+                params.append(payload.min_score)
+            if payload.tier_filter > 0:
+                clauses.append("location_tier = ?")
+                params.append(payload.tier_filter)
+            jobs = conn.execute(
+                f"""
+                SELECT * FROM jobs
+                WHERE {' AND '.join(clauses)}
+                ORDER BY CASE WHEN location_tier = 0 THEN 9 ELSE COALESCE(location_tier, 2) END ASC,
+                         COALESCE(match_score, -1) DESC,
+                         discovered_at DESC
+                LIMIT ?
+                """,
+                (*params, payload.top_n),
+            ).fetchall()
+
+        if not jobs:
+            raise HTTPException(status_code=400, detail="No matching jobs found to prepare.")
+
+        app_ids: list[int] = []
+        for j in jobs:
+            existing = conn.execute("SELECT id FROM applications WHERE job_id = ?", (j["id"],)).fetchone()
+            if existing:
+                app_ids.append(existing["id"])
+                continue
+            cur = conn.execute(
+                "INSERT INTO applications (job_id, status, notes, created_at, updated_at) VALUES (?, 'saved', 'Auto-prepared batch', ?, ?)",
+                (j["id"], now, now),
+            )
+            aid = cur.lastrowid
+            conn.execute(
+                "INSERT INTO status_history (application_id, old_status, new_status, note, changed_at) VALUES (?, '', 'saved', 'Queued via Batch Auto-Prepare', ?)",
+                (aid, now),
+            )
+            conn.execute("UPDATE jobs SET status = 'approved', updated_at = ? WHERE id = ?", (now, j["id"]))
+            app_ids.append(aid)
+
+    prepared: list[dict[str, Any]] = []
+    total_warnings = 0
+    for aid in app_ids:
+        app_full, mode, warnings = await _tailor_single_app(aid)
+        total_warnings += len(warnings)
+        prepared.append(
+            {
+                "id": app_full["id"],
+                "company": app_full["company"],
+                "title": app_full["title"],
+                "location_tier": app_full.get("location_tier", 2),
+                "mode": mode,
+                "warnings": len(warnings),
+            }
+        )
+
+    return {
+        "prepared_count": len(prepared),
+        "total_warnings": total_warnings,
+        "applications": prepared,
+    }
+
+
+@router.post("/applications/assist-queue")
+def start_assist_queue(payload: AssistQueueRequest) -> dict[str, Any]:
+    """Open ready_for_review applications sequentially in Chromium with Smart Auto-Fill."""
+    with db_session() as conn:
+        profile = fetch_profile_dict(conn)
+        qa_bank = [dict(r) for r in conn.execute("SELECT question_key, question_text, answer_text FROM qa_bank").fetchall()]
+        if payload.application_ids:
+            placeholders = ",".join("?" for _ in payload.application_ids)
+            rows = conn.execute(
+                f"SELECT id FROM applications WHERE id IN ({placeholders}) ORDER BY id ASC",
+                tuple(payload.application_ids),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT a.id FROM applications a
+                JOIN jobs j ON j.id = a.job_id
+                WHERE a.status IN ('ready_for_review', 'saved')
+                ORDER BY CASE WHEN j.location_tier = 0 THEN 9 ELSE COALESCE(j.location_tier, 2) END ASC,
+                         COALESCE(j.match_score, -1) DESC
+                LIMIT ?
+                """,
+                (payload.limit,),
+            ).fetchall()
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            app_full = _fetch_app_full(conn, r["id"])
+            combined_qa = [
+                {"question_key": "", "question_text": a["question_text"], "answer_text": a["answer_text"]}
+                for a in app_full.get("answers", [])
+            ] + qa_bank
+            items.append(
+                {
+                    "app_id": app_full["id"],
+                    "url": app_full["source_url"],
+                    "profile": profile,
+                    "cover_letter_text": app_full.get("cover_letter_text", ""),
+                    "resume_rel": app_full.get("resume_path", ""),
+                    "cover_rel": app_full.get("cover_letter_path", ""),
+                    "qa_entries": combined_qa,
+                }
+            )
+    try:
+        return launch_assist_queue(items)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/applications/{app_id}/tailor")
+async def tailor_application(app_id: int) -> dict[str, Any]:
+    app_full, mode, warnings = await _tailor_single_app(app_id)
+    return {
+        "application": app_full,
+        "generation_mode": mode,
+        "grounding_warnings": warnings,
+    }
 
 
 @router.post("/applications/{app_id}/answers", status_code=201)
@@ -360,6 +529,11 @@ def start_playwright_assist(app_id: int) -> dict[str, Any]:
     with db_session() as conn:
         app_full = _fetch_app_full(conn, app_id)
         profile = fetch_profile_dict(conn)
+        qa_bank = [dict(r) for r in conn.execute("SELECT question_key, question_text, answer_text FROM qa_bank").fetchall()]
+    combined_qa = [
+        {"question_key": "", "question_text": a["question_text"], "answer_text": a["answer_text"]}
+        for a in app_full.get("answers", [])
+    ] + qa_bank
     try:
         return launch_assist_session(
             app_id=app_id,
@@ -368,6 +542,7 @@ def start_playwright_assist(app_id: int) -> dict[str, Any]:
             cover_letter_text=app_full.get("cover_letter_text", ""),
             resume_rel=app_full.get("resume_path", ""),
             cover_rel=app_full.get("cover_letter_path", ""),
+            qa_entries=combined_qa,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

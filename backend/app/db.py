@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     matched_skills_json TEXT NOT NULL DEFAULT '[]',
     missing_skills_json TEXT NOT NULL DEFAULT '[]',
     scoring_mode TEXT NOT NULL DEFAULT '',
+    location_tier INTEGER NOT NULL DEFAULT 2,
+    location_reason TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'new',
     discovered_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -78,6 +80,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_score ON jobs(match_score DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_tier ON jobs(location_tier ASC, match_score DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_discovered ON jobs(discovered_at DESC);
 
 CREATE TABLE IF NOT EXISTS applications (
@@ -90,6 +93,7 @@ CREATE TABLE IF NOT EXISTS applications (
     tailored_summary TEXT NOT NULL DEFAULT '',
     tailored_bullets_json TEXT NOT NULL DEFAULT '[]',
     cover_letter_text TEXT NOT NULL DEFAULT '',
+    grounding_warnings_json TEXT NOT NULL DEFAULT '[]',
     confirmation_ref TEXT NOT NULL DEFAULT '',
     evidence_path TEXT NOT NULL DEFAULT '',
     applied_at TEXT,
@@ -176,6 +180,18 @@ def init_db(db_path: Path | None = None) -> None:
 
     with db_session(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        # Safe additive migrations for existing SQLite databases created by earlier versions.
+        job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "location_tier" not in job_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN location_tier INTEGER NOT NULL DEFAULT 2")
+        if "location_reason" not in job_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN location_reason TEXT NOT NULL DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_tier ON jobs(location_tier ASC, match_score DESC)")
+
+        app_cols = {r["name"] for r in conn.execute("PRAGMA table_info(applications)").fetchall()}
+        if "grounding_warnings_json" not in app_cols:
+            conn.execute("ALTER TABLE applications ADD COLUMN grounding_warnings_json TEXT NOT NULL DEFAULT '[]'")
+
         now = utc_now()
         default_prefs = json.dumps({"location_policy": DEFAULT_LOCATION_POLICY})
         conn.execute(
@@ -185,17 +201,22 @@ def init_db(db_path: Path | None = None) -> None:
             """,
             (DEFAULT_TARGET_LOCATIONS, default_prefs, now),
         )
-        # Ensure existing profile rows created before this upgrade get default Bangalore/remote prefs if empty.
+        # Upgrade existing profile rows smoothly if location_policy lacks allow_other_india_cities.
         row = conn.execute("SELECT target_locations, preferences_json FROM profile WHERE id = 1").fetchone()
         if row:
             prefs = loads_json(row["preferences_json"], {})
             changed = False
             new_locs = row["target_locations"]
-            if not (new_locs or "").strip():
+            if not (new_locs or "").strip() or new_locs == "Bangalore, India (onsite/hybrid); Remote anywhere":
                 new_locs = DEFAULT_TARGET_LOCATIONS
                 changed = True
-            if "location_policy" not in prefs:
+            lp = prefs.get("location_policy")
+            if not isinstance(lp, dict):
                 prefs["location_policy"] = DEFAULT_LOCATION_POLICY
+                changed = True
+            elif "allow_other_india_cities" not in lp:
+                lp["allow_other_india_cities"] = True
+                prefs["location_policy"] = lp
                 changed = True
             if changed:
                 conn.execute(

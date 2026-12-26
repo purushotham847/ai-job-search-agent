@@ -235,40 +235,74 @@ export default function ProfilePage() {
           onChange={(e) => setSkillsText(e.target.value)}
         />
         <div className="rounded-lg border border-blue-900/50 bg-blue-950/20 p-3 text-xs text-slate-300 space-y-2">
-          <p className="font-medium text-blue-200">Job Search Location Policy (used in Discovery & Scoring)</p>
+          <p className="font-medium text-blue-200">3-Tier Job Search Location Policy (Discovery &amp; Scoring Priority)</p>
           <p className="text-slate-400">
-            Default: <span className="text-slate-200">Bangalore / Bengaluru (onsite &amp; hybrid)</span> OR{" "}
-            <span className="text-slate-200">Remote anywhere</span>.
+            <span className="text-emerald-300 font-medium">P1:</span> Bengaluru / Bangalore (onsite &amp; hybrid) ·{" "}
+            <span className="text-sky-300 font-medium">P2:</span> Remote (worldwide / India-eligible) ·{" "}
+            <span className="text-amber-300 font-medium">P3:</span> Other India cities (Hyderabad, Pune, Mumbai, Chennai, NCR)
           </p>
-          <label className="inline-flex items-center gap-2 text-slate-200">
-            <input
-              type="checkbox"
-              checked={Boolean(
-                ((profile.preferences?.location_policy as Record<string, unknown> | undefined)
-                  ?.enforce_filter_on_discover) ?? true
-              )}
-              onChange={(e) => {
-                const currentPolicy =
-                  (profile.preferences?.location_policy as Record<string, unknown> | undefined) || {
-                    allowed_cities: ["bangalore", "bengaluru", "blr"],
-                    allow_onsite_in_cities: true,
-                    allow_hybrid_in_cities: true,
-                    allow_remote_anywhere: true,
-                  };
-                setProfile({
-                  ...profile,
-                  preferences: {
-                    ...(profile.preferences || {}),
-                    location_policy: {
-                      ...currentPolicy,
-                      enforce_filter_on_discover: e.target.checked,
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+            <label className="inline-flex items-center gap-2 text-slate-200">
+              <input
+                type="checkbox"
+                checked={Boolean(
+                  ((profile.preferences?.location_policy as Record<string, unknown> | undefined)
+                    ?.enforce_filter_on_discover) ?? true
+                )}
+                onChange={(e) => {
+                  const currentPolicy =
+                    (profile.preferences?.location_policy as Record<string, unknown> | undefined) || {
+                      allowed_cities: ["bangalore", "bengaluru", "blr"],
+                      allow_onsite_in_cities: true,
+                      allow_hybrid_in_cities: true,
+                      allow_remote_anywhere: true,
+                      allow_other_india_cities: true,
+                    };
+                  setProfile({
+                    ...profile,
+                    preferences: {
+                      ...(profile.preferences || {}),
+                      location_policy: {
+                        ...currentPolicy,
+                        enforce_filter_on_discover: e.target.checked,
+                      },
                     },
-                  },
-                });
-              }}
-            />
-            Filter out jobs outside Bangalore (onsite/hybrid) or Remote during Find Jobs
-          </label>
+                  });
+                }}
+              />
+              Enforce filter during Find Jobs (reject US/EU-only remote)
+            </label>
+            <label className="inline-flex items-center gap-2 text-slate-200">
+              <input
+                type="checkbox"
+                checked={Boolean(
+                  ((profile.preferences?.location_policy as Record<string, unknown> | undefined)
+                    ?.allow_other_india_cities) ?? true
+                )}
+                onChange={(e) => {
+                  const currentPolicy =
+                    (profile.preferences?.location_policy as Record<string, unknown> | undefined) || {
+                      allowed_cities: ["bangalore", "bengaluru", "blr"],
+                      allow_onsite_in_cities: true,
+                      allow_hybrid_in_cities: true,
+                      allow_remote_anywhere: true,
+                      enforce_filter_on_discover: true,
+                    };
+                  setProfile({
+                    ...profile,
+                    preferences: {
+                      ...(profile.preferences || {}),
+                      location_policy: {
+                        ...currentPolicy,
+                        allow_other_india_cities: e.target.checked,
+                      },
+                    },
+                  });
+                }}
+              />
+              Include P3 other India cities
+            </label>
+          </div>
         </div>
         <textarea
           rows={3}
