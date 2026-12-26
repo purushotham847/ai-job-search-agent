@@ -1,0 +1,374 @@
+"""Zero-config, resume-driven job discovery using free public job APIs & RSS feeds.
+
+No user-configured job sources, logins, paid APIs, or scraping of gated sites required.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import xml.etree.ElementTree as ET
+from typing import Any
+from urllib.parse import quote_plus
+
+import httpx
+
+from app.config import settings
+from app.services.discovery import detect_work_mode, strip_html
+
+USER_AGENT = "AI-Job-Agent-Local/1.0 (+personal local job tracker)"
+
+ROLE_STOPWORDS = {
+    "senior", "junior", "lead", "staff", "principal", "associate", "mid", "level",
+    "remote", "india", "bangalore", "bengaluru", "hybrid", "onsite", "looking",
+    "for", "and", "the", "with", "developer", "engineer", "specialist", "at",
+}
+
+
+def build_search_queries(profile: dict[str, Any], max_queries: int = 5) -> list[str]:
+    """Derive concise search terms directly from the user's extracted resume & profile."""
+    queries: list[str] = []
+    seen: set[str] = set()
+
+    def push(term: str) -> None:
+        cleaned = term.strip()
+        low = cleaned.lower()
+        if cleaned and len(cleaned) >= 2 and low not in seen:
+            seen.add(low)
+            queries.append(cleaned)
+
+    # 1. Target roles (highest signal)
+    for role in str(profile.get("target_roles") or "").split(","):
+        r = role.strip()
+        if r:
+            push(r)
+            if len(queries) >= 2:
+                break
+
+    # 2. Headline fallback
+    headline = str(profile.get("headline") or "").strip()
+    if headline and len(queries) < 2:
+        push(headline.split("|")[0].strip())
+
+    # 3. Core skills (pick concise high-signal skills)
+    for skill in profile.get("skills") or []:
+        s = str(skill).strip()
+        if s and len(s) <= 24:
+            push(s)
+        if len(queries) >= max_queries:
+            break
+
+    # 4. Safe fallback if profile is almost empty
+    if not queries:
+        push("software engineer")
+        push("python")
+        push("developer")
+
+    return queries[:max_queries]
+
+
+def matches_resume_relevance(job: dict[str, Any], profile: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Keep only jobs that meaningfully overlap with the candidate's resume skills or target roles."""
+    skills = [str(s).strip() for s in (profile.get("skills") or []) if str(s).strip()]
+    roles = [r.strip().lower() for r in str(profile.get("target_roles") or "").split(",") if r.strip()]
+    headline = str(profile.get("headline") or "").strip().lower()
+
+    # If the user hasn't uploaded a resume or added skills yet, don't block everything.
+    if not skills and not roles and not headline:
+        return True, []
+
+    haystack = f"{job.get('title', '')} {job.get('description', '')[:3000]}".lower()
+    title_low = str(job.get("title") or "").lower()
+    hits: list[str] = []
+
+    for s in skills:
+        if re.search(rf"(?<![a-zA-Z0-9]){re.escape(s.lower())}(?![a-zA-Z0-9])", haystack):
+            hits.append(s)
+
+    role_hit = False
+    for r in roles + ([headline] if headline else []):
+        tokens = [t for t in re.findall(r"[a-zA-Z0-9+#.]{3,}", r) if t not in ROLE_STOPWORDS]
+        if r and r in title_low:
+            role_hit = True
+            break
+        if tokens and all(t in title_low for t in tokens[:2]):
+            role_hit = True
+            break
+
+    if role_hit or len(hits) >= 2:
+        return True, hits[:8]
+    # Single high-signal skill appearing right in the job title (e.g. "Python Developer")
+    if any(
+        re.search(rf"(?<![a-zA-Z0-9]){re.escape(h.lower())}(?![a-zA-Z0-9])", title_low)
+        for h in hits
+    ):
+        return True, hits[:8]
+    return False, []
+
+
+def _normalize_remotive(data: dict[str, Any], limit: int = 30) -> list[dict[str, Any]]:
+    jobs: list[dict[str, Any]] = []
+    for item in (data.get("jobs") or [])[:limit]:
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        _, desc = strip_html(str(item.get("description") or ""))
+        loc = str(item.get("candidate_required_location") or "Remote - Worldwide").strip()
+        if "remote" not in loc.lower():
+            loc = f"Remote ({loc})"
+        jobs.append(
+            {
+                "company": str(item.get("company_name") or "Unknown").strip(),
+                "title": str(item.get("title") or "Untitled Role").strip(),
+                "location": loc,
+                "work_mode": "remote",
+                "source": "auto:remotive",
+                "source_url": url,
+                "description": desc[:15000],
+            }
+        )
+    return jobs
+
+
+def _normalize_jobicy(data: dict[str, Any], limit: int = 30) -> list[dict[str, Any]]:
+    jobs: list[dict[str, Any]] = []
+    for item in (data.get("jobs") or [])[:limit]:
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        _, desc = strip_html(
+            str(item.get("jobDescription") or item.get("jobExcerpt") or "")
+        )
+        geo = str(item.get("jobGeo") or "Anywhere").strip()
+        jobs.append(
+            {
+                "company": str(item.get("companyName") or "Unknown").strip(),
+                "title": str(item.get("jobTitle") or "Untitled Role").strip(),
+                "location": f"Remote - {geo}",
+                "work_mode": "remote",
+                "source": "auto:jobicy",
+                "source_url": url,
+                "description": desc[:15000],
+            }
+        )
+    return jobs
+
+
+def _normalize_arbeitnow(data: dict[str, Any], limit: int = 40) -> list[dict[str, Any]]:
+    jobs: list[dict[str, Any]] = []
+    for item in (data.get("data") or [])[:limit]:
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        _, desc = strip_html(str(item.get("description") or ""))
+        loc = str(item.get("location") or "").strip()
+        is_remote = bool(item.get("remote"))
+        if is_remote and "remote" not in loc.lower():
+            loc = f"Remote ({loc})" if loc else "Remote"
+        tags = ", ".join(str(t) for t in (item.get("tags") or [])[:8])
+        full_desc = f"{desc}\nSkills/Tags: {tags}".strip() if tags else desc
+        jobs.append(
+            {
+                "company": str(item.get("company_name") or "Unknown").strip(),
+                "title": str(item.get("title") or "Untitled Role").strip(),
+                "location": loc,
+                "work_mode": "remote" if is_remote else detect_work_mode(full_desc, loc),
+                "source": "auto:arbeitnow",
+                "source_url": url,
+                "description": full_desc[:15000],
+            }
+        )
+    return jobs
+
+
+def _normalize_remoteok(data: list[Any], limit: int = 40) -> list[dict[str, Any]]:
+    jobs: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict) or not item.get("position"):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        _, desc = strip_html(str(item.get("description") or ""))
+        loc = str(item.get("location") or "Remote - Worldwide").strip()
+        if "remote" not in loc.lower():
+            loc = f"Remote ({loc})"
+        tags = ", ".join(str(t) for t in (item.get("tags") or [])[:10])
+        full_desc = f"{desc}\nTags: {tags}".strip() if tags else desc
+        jobs.append(
+            {
+                "company": str(item.get("company") or "Unknown").strip(),
+                "title": str(item.get("position") or "Untitled Role").strip(),
+                "location": loc,
+                "work_mode": "remote",
+                "source": "auto:remoteok",
+                "source_url": url,
+                "description": full_desc[:15000],
+            }
+        )
+        if len(jobs) >= limit:
+            break
+    return jobs
+
+
+def _normalize_themuse(data: dict[str, Any], limit: int = 25) -> list[dict[str, Any]]:
+    jobs: list[dict[str, Any]] = []
+    for item in (data.get("results") or [])[:limit]:
+        refs = item.get("refs") or {}
+        url = str(refs.get("landing_page") or "").strip()
+        if not url:
+            continue
+        _, desc = strip_html(str(item.get("contents") or ""))
+        locs = [str(l.get("name") or "") for l in (item.get("locations") or []) if l.get("name")]
+        loc_str = ", ".join(locs)
+        company = str((item.get("company") or {}).get("name") or "Unknown").strip()
+        jobs.append(
+            {
+                "company": company,
+                "title": str(item.get("name") or "Untitled Role").strip(),
+                "location": loc_str,
+                "work_mode": detect_work_mode(desc, loc_str),
+                "source": "auto:themuse",
+                "source_url": url,
+                "description": desc[:15000],
+            }
+        )
+    return jobs
+
+
+def _normalize_wwr_rss(xml_bytes: bytes, limit: int = 40) -> list[dict[str, Any]]:
+    root = ET.fromstring(xml_bytes)
+    jobs: list[dict[str, Any]] = []
+    for item in root.findall(".//item")[:limit]:
+        raw_title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        _, desc = strip_html(item.findtext("description") or "")
+        if not link:
+            continue
+        if ":" in raw_title:
+            company, title = [p.strip() for p in raw_title.split(":", 1)]
+        else:
+            company, title = "Unknown", raw_title or "Untitled Role"
+        region = (item.findtext("region") or "").strip()
+        loc = f"Remote ({region})" if region else "Remote - Worldwide"
+        jobs.append(
+            {
+                "company": company,
+                "title": title,
+                "location": loc,
+                "work_mode": "remote",
+                "source": "auto:weworkremotely",
+                "source_url": link,
+                "description": desc[:15000],
+            }
+        )
+    return jobs
+
+
+async def _fetch_feed(
+    client: httpx.AsyncClient,
+    label: str,
+    url: str,
+    parser,
+) -> tuple[str, list[dict[str, Any]], str]:
+    try:
+        resp = await client.get(url)
+        resp.raise_for_status()
+        if parser is _normalize_wwr_rss:
+            return label, parser(resp.content), ""
+        return label, parser(resp.json()), ""
+    except Exception as exc:
+        return label, [], f"{label}: {str(exc)[:140]}"
+
+
+async def discover_jobs_from_resume(
+    profile: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[str], list[str], dict[str, int]]:
+    """Query free public job APIs using keywords derived directly from the candidate's resume.
+
+    Returns (candidate_jobs, search_queries, errors, per_feed_counts).
+    """
+    queries = build_search_queries(profile, max_queries=4)
+    primary_query = quote_plus(queries[0]) if queries else "software+engineer"
+    secondary_tag = quote_plus(queries[1].split()[0].lower()) if len(queries) > 1 else "python"
+
+    # Public, unauthenticated APIs covering Remote anywhere + Bangalore, India.
+    targets = [
+        (
+            f"remotive ({queries[0]})",
+            f"https://remotive.com/api/remote-jobs?search={primary_query}&limit=30",
+            _normalize_remotive,
+        ),
+        (
+            f"jobicy ({queries[0]})",
+            f"https://jobicy.com/api/v2/remote-jobs?count=30&tag={primary_query}",
+            _normalize_jobicy,
+        ),
+        (
+            "jobicy (remote)",
+            f"https://jobicy.com/api/v2/remote-jobs?count=30&tag={secondary_tag}",
+            _normalize_jobicy,
+        ),
+        (
+            "arbeitnow",
+            "https://www.arbeitnow.com/api/job-board-api",
+            _normalize_arbeitnow,
+        ),
+        (
+            "remoteok",
+            "https://remoteok.com/api",
+            _normalize_remoteok,
+        ),
+        (
+            "themuse (Bangalore, India)",
+            "https://www.themuse.com/api/public/jobs?location=Bangalore%2C%20India&page=1",
+            _normalize_themuse,
+        ),
+        (
+            "themuse (Flexible/Remote)",
+            "https://www.themuse.com/api/public/jobs?location=Flexible%20%2F%20Remote&page=1",
+            _normalize_themuse,
+        ),
+        (
+            "weworkremotely",
+            "https://weworkremotely.com/remote-jobs.rss",
+            _normalize_wwr_rss,
+        ),
+    ]
+
+    # Add a skill-specific Remotive search if we have a distinct second query
+    if len(queries) > 1 and queries[1].lower() != queries[0].lower():
+        targets.append(
+            (
+                f"remotive ({queries[1]})",
+                f"https://remotive.com/api/remote-jobs?search={quote_plus(queries[1])}&limit=25",
+                _normalize_remotive,
+            )
+        )
+
+    async with httpx.AsyncClient(
+        timeout=settings.discovery_timeout_seconds,
+        follow_redirects=True,
+        headers={"User-Agent": USER_AGENT},
+    ) as client:
+        results = await asyncio.gather(
+            *[_fetch_feed(client, label, url, parser) for label, url, parser in targets]
+        )
+
+    all_jobs: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    errors: list[str] = []
+    counts: dict[str, int] = {}
+
+    for label, items, err in results:
+        if err:
+            errors.append(err)
+            counts[label] = 0
+            continue
+        counts[label] = len(items)
+        for job in items:
+            url = job["source_url"]
+            if url not in seen_urls:
+                seen_urls.add(url)
+                all_jobs.append(job)
+
+    return all_jobs, queries, errors, counts

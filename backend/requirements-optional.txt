@@ -1,0 +1,2 @@
+# Optional browser automation (install when ready to use Assist Apply)
+playwright==1.49.1
