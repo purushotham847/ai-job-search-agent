@@ -23,33 +23,50 @@ ROLE_STOPWORDS = {
     "for", "and", "the", "with", "developer", "engineer", "specialist", "at",
 }
 
+SENTENCE_NOISE_WORDS = {
+    "experience", "developing", "building", "passionate", "seeking", "looking",
+    "skilled", "proficient", "years", "worked", "using", "across", "strong",
+}
+
+
+def _clean_query_phrase(raw: str) -> str:
+    """Keep search queries short (1-3 words) so public API tag/search filters actually match."""
+    cleaned = re.sub(r"[^a-zA-Z0-9+#.\s-]", " ", raw).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if not cleaned:
+        return ""
+    words = cleaned.split()
+    # Reject prose sentences like "experience developing Python-based AI pipelines and backend services."
+    if len(words) > 4 or any(w.lower() in SENTENCE_NOISE_WORDS for w in words):
+        return ""
+    return cleaned[:32]
+
 
 def build_search_queries(profile: dict[str, Any], max_queries: int = 5) -> list[str]:
-    """Derive concise search terms directly from the user's extracted resume & profile."""
+    """Derive concise, API-friendly search terms directly from the user's extracted resume & profile."""
     queries: list[str] = []
     seen: set[str] = set()
 
     def push(term: str) -> None:
-        cleaned = term.strip()
+        cleaned = _clean_query_phrase(term)
         low = cleaned.lower()
         if cleaned and len(cleaned) >= 2 and low not in seen:
             seen.add(low)
             queries.append(cleaned)
 
-    # 1. Target roles (highest signal)
+    # 1. Clean short target roles (highest signal)
     for role in str(profile.get("target_roles") or "").split(","):
-        r = role.strip()
-        if r:
-            push(r)
+        if role.strip():
+            push(role)
             if len(queries) >= 2:
                 break
 
-    # 2. Headline fallback
+    # 2. Clean short headline fallback
     headline = str(profile.get("headline") or "").strip()
     if headline and len(queries) < 2:
-        push(headline.split("|")[0].strip())
+        push(headline.split("|")[0])
 
-    # 3. Core skills (pick concise high-signal skills)
+    # 3. Core high-signal skills (always clean short keywords for tag APIs!)
     for skill in profile.get("skills") or []:
         s = str(skill).strip()
         if s and len(s) <= 24:
@@ -59,9 +76,9 @@ def build_search_queries(profile: dict[str, Any], max_queries: int = 5) -> list[
 
     # 4. Safe fallback if profile is almost empty
     if not queries:
-        push("software engineer")
         push("python")
-        push("developer")
+        push("software engineer")
+        push("backend")
 
     return queries[:max_queries]
 
@@ -69,10 +86,10 @@ def build_search_queries(profile: dict[str, Any], max_queries: int = 5) -> list[
 def matches_resume_relevance(job: dict[str, Any], profile: dict[str, Any]) -> tuple[bool, list[str]]:
     """Keep only jobs that meaningfully overlap with the candidate's resume skills or target roles."""
     skills = [str(s).strip() for s in (profile.get("skills") or []) if str(s).strip()]
-    roles = [r.strip().lower() for r in str(profile.get("target_roles") or "").split(",") if r.strip()]
-    headline = str(profile.get("headline") or "").strip().lower()
+    roles = [_clean_query_phrase(r).lower() for r in str(profile.get("target_roles") or "").split(",")]
+    roles = [r for r in roles if r]
+    headline = _clean_query_phrase(str(profile.get("headline") or "")).lower()
 
-    # If the user hasn't uploaded a resume or added skills yet, don't block everything.
     if not skills and not roles and not headline:
         return True, []
 
@@ -96,7 +113,6 @@ def matches_resume_relevance(job: dict[str, Any], profile: dict[str, Any]) -> tu
 
     if role_hit or len(hits) >= 2:
         return True, hits[:8]
-    # Single high-signal skill appearing right in the job title (e.g. "Python Developer")
     if any(
         re.search(rf"(?<![a-zA-Z0-9]){re.escape(h.lower())}(?![a-zA-Z0-9])", title_low)
         for h in hits
@@ -210,24 +226,25 @@ def _normalize_remoteok(data: list[Any], limit: int = 40) -> list[dict[str, Any]
     return jobs
 
 
-def _normalize_themuse(data: dict[str, Any], limit: int = 25) -> list[dict[str, Any]]:
+def _normalize_himalayas(data: dict[str, Any], limit: int = 35) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
-    for item in (data.get("results") or [])[:limit]:
-        refs = item.get("refs") or {}
-        url = str(refs.get("landing_page") or "").strip()
+    for item in (data.get("jobs") or [])[:limit]:
+        url = str(item.get("applicationLink") or item.get("guid") or "").strip()
         if not url:
             continue
-        _, desc = strip_html(str(item.get("contents") or ""))
-        locs = [str(l.get("name") or "") for l in (item.get("locations") or []) if l.get("name")]
-        loc_str = ", ".join(locs)
-        company = str((item.get("company") or {}).get("name") or "Unknown").strip()
+        _, desc = strip_html(str(item.get("description") or item.get("excerpt") or ""))
+        restrictions = item.get("locationRestrictions") or []
+        if isinstance(restrictions, list) and restrictions:
+            loc = f"Remote ({', '.join(str(r) for r in restrictions[:6])})"
+        else:
+            loc = "Remote - Worldwide"
         jobs.append(
             {
-                "company": company,
-                "title": str(item.get("name") or "Untitled Role").strip(),
-                "location": loc_str,
-                "work_mode": detect_work_mode(desc, loc_str),
-                "source": "auto:themuse",
+                "company": str(item.get("companyName") or "Unknown").strip(),
+                "title": str(item.get("title") or "Untitled Role").strip(),
+                "location": loc,
+                "work_mode": "remote",
+                "source": "auto:himalayas",
                 "source_url": url,
                 "description": desc[:15000],
             }
@@ -283,29 +300,28 @@ async def _fetch_feed(
 async def discover_jobs_from_resume(
     profile: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[str], list[str], dict[str, int]]:
-    """Query free public job APIs using keywords derived directly from the candidate's resume.
+    """Query free public job APIs using clean keywords derived from the candidate's resume."""
+    queries = build_search_queries(profile, max_queries=5)
+    primary = quote_plus(queries[0])
+    # Jobicy expects a single clean lowercase tag word (no punctuation/sentences)
+    tag1 = quote_plus(re.sub(r"[^a-z0-9-]", "", queries[0].split()[0].lower()) or "python")
+    tag2_raw = queries[1].split()[0].lower() if len(queries) > 1 else "developer"
+    tag2 = quote_plus(re.sub(r"[^a-z0-9-]", "", tag2_raw) or "developer")
 
-    Returns (candidate_jobs, search_queries, errors, per_feed_counts).
-    """
-    queries = build_search_queries(profile, max_queries=4)
-    primary_query = quote_plus(queries[0]) if queries else "software+engineer"
-    secondary_tag = quote_plus(queries[1].split()[0].lower()) if len(queries) > 1 else "python"
-
-    # Public, unauthenticated APIs covering Remote anywhere + Bangalore, India.
     targets = [
         (
             f"remotive ({queries[0]})",
-            f"https://remotive.com/api/remote-jobs?search={primary_query}&limit=30",
+            f"https://remotive.com/api/remote-jobs?search={primary}&limit=30",
             _normalize_remotive,
         ),
         (
-            f"jobicy ({queries[0]})",
-            f"https://jobicy.com/api/v2/remote-jobs?count=30&tag={primary_query}",
+            f"jobicy ({tag1})",
+            f"https://jobicy.com/api/v2/remote-jobs?count=30&tag={tag1}",
             _normalize_jobicy,
         ),
         (
-            "jobicy (remote)",
-            f"https://jobicy.com/api/v2/remote-jobs?count=30&tag={secondary_tag}",
+            f"jobicy ({tag2})",
+            f"https://jobicy.com/api/v2/remote-jobs?count=30&tag={tag2}",
             _normalize_jobicy,
         ),
         (
@@ -319,14 +335,9 @@ async def discover_jobs_from_resume(
             _normalize_remoteok,
         ),
         (
-            "themuse (Bangalore, India)",
-            "https://www.themuse.com/api/public/jobs?location=Bangalore%2C%20India&page=1",
-            _normalize_themuse,
-        ),
-        (
-            "themuse (Flexible/Remote)",
-            "https://www.themuse.com/api/public/jobs?location=Flexible%20%2F%20Remote&page=1",
-            _normalize_themuse,
+            "himalayas",
+            "https://himalayas.app/jobs/api?limit=35",
+            _normalize_himalayas,
         ),
         (
             "weworkremotely",
@@ -335,7 +346,6 @@ async def discover_jobs_from_resume(
         ),
     ]
 
-    # Add a skill-specific Remotive search if we have a distinct second query
     if len(queries) > 1 and queries[1].lower() != queries[0].lower():
         targets.append(
             (

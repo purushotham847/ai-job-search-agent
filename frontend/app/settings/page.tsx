@@ -277,7 +277,7 @@ export default function SettingsPage() {
           Optional Custom Job Sources (Extra Boards)
         </h2>
         <p className="text-xs text-slate-400">
-          Not required — <span className="text-slate-200">Find Jobs from My Resume</span> already searches Remotive, Jobicy, Arbeitnow, RemoteOK, The Muse (Bangalore &amp; Remote), and We Work Remotely automatically. Add company slugs here only if you want extra boards tracked.
+          Not required — <span className="text-slate-200">Find Jobs from My Resume</span> already searches Remotive, Jobicy, Arbeitnow, RemoteOK, Himalayas, and We Work Remotely automatically. Add company slugs here only if you want extra boards tracked (great for Bangalore startups on Greenhouse / Lever / Ashby).
         </p>
         <div className="space-y-2">
           {!sources.length ? (

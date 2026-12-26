@@ -94,6 +94,10 @@ def _guess_location(text: str) -> str:
 
 def _guess_headline(text: str, full_name: str) -> str:
     lines = [ln.strip() for ln in text.splitlines()[:8] if ln.strip()]
+    sentence_verbs = (
+        "experience ", "developing ", "building ", "passionate ", "looking ",
+        "seeking ", "skilled in ", "worked ", "responsible ", "years of ",
+    )
     for line in lines:
         if full_name and line.lower() == full_name.lower():
             continue
@@ -101,7 +105,12 @@ def _guess_headline(text: str, full_name: str) -> str:
             continue
         if re.fullmatch(r"[\d+\s().-]+", line):
             continue
-        if 12 <= len(line) <= 95 and any(
+        # Reject full summary sentences (too long, ends with period, or starts with summary verbs)
+        if line.endswith(".") or len(line.split()) > 7:
+            continue
+        if any(v in line.lower() for v in sentence_verbs):
+            continue
+        if 8 <= len(line) <= 70 and any(
             k in line.lower()
             for k in (
                 "engineer", "developer", "architect", "analyst", "scientist",

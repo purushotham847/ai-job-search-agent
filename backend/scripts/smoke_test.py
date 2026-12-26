@@ -46,10 +46,10 @@ def main() -> None:
         from app.db import backup_sqlite, db_session, init_db, utc_now
         from app.services.auto_discover import (
             _normalize_arbeitnow,
+            _normalize_himalayas,
             _normalize_jobicy,
             _normalize_remoteok,
             _normalize_remotive,
-            _normalize_themuse,
             _normalize_wwr_rss,
             build_search_queries,
             matches_resume_relevance,
@@ -205,12 +205,30 @@ def main() -> None:
         seed_keys = {s["question_key"] for s in seeds}
         assert {"preferred_work_location", "years_of_experience", "education_background", "key_skills"} <= seed_keys, seed_keys
 
-        # Bangalore onsite/hybrid & Remote-anywhere location policy
+        # Bangalore onsite/hybrid & India-eligible remote-anywhere policy (incl. real run #1 regressions)
         assert evaluate_location_match({"location": "Bangalore, India", "work_mode": "onsite", "title": "SDE"}, DEFAULT_LOCATION_POLICY)["matches"] is True
         assert evaluate_location_match({"location": "Bengaluru", "work_mode": "hybrid", "title": "Backend Eng"}, DEFAULT_LOCATION_POLICY)["matches"] is True
         assert evaluate_location_match({"location": "Remote - Worldwide", "work_mode": "unknown", "title": "Developer"}, DEFAULT_LOCATION_POLICY)["matches"] is True
+        assert evaluate_location_match({"location": "Remote (Anywhere in the World)", "work_mode": "remote", "title": "Dev"}, DEFAULT_LOCATION_POLICY)["matches"] is True
+        assert evaluate_location_match({"location": "Remote (Asia)", "work_mode": "remote", "title": "AI Eng"}, DEFAULT_LOCATION_POLICY)["matches"] is True
+        assert evaluate_location_match({"location": "Remote - APAC, EMEA, LATAM, Canada, USA", "work_mode": "remote", "title": "Eng"}, DEFAULT_LOCATION_POLICY)["matches"] is True
         assert evaluate_location_match({"location": "San Francisco, CA", "work_mode": "onsite", "title": "Engineer"}, DEFAULT_LOCATION_POLICY)["matches"] is False
         assert evaluate_location_match({"location": "Mumbai, India", "work_mode": "hybrid", "title": "Engineer"}, DEFAULT_LOCATION_POLICY)["matches"] is False
+        assert evaluate_location_match({"location": "Remote (USA, Canada, USA timezones)", "work_mode": "remote", "title": "Rails"}, DEFAULT_LOCATION_POLICY)["matches"] is False
+        assert evaluate_location_match({"location": "Remote - Bulgaria, Czechia, Hungary, Ireland, Poland, UK, Ukraine", "work_mode": "remote", "title": "Backend"}, DEFAULT_LOCATION_POLICY)["matches"] is False
+        assert evaluate_location_match({"location": "Remote - France, Spain, UK", "work_mode": "remote", "title": "Data"}, DEFAULT_LOCATION_POLICY)["matches"] is False
+        assert evaluate_location_match({"location": "Remote - EMEA, LATAM, Canada, USA", "work_mode": "remote", "title": "SRE"}, DEFAULT_LOCATION_POLICY)["matches"] is False
+        assert evaluate_location_match({"location": "Remote - UK", "work_mode": "remote", "title": "Actuarial"}, DEFAULT_LOCATION_POLICY)["matches"] is False
+        assert evaluate_location_match({"location": "Remote (US Only)", "work_mode": "remote", "title": "PM"}, DEFAULT_LOCATION_POLICY)["matches"] is False
+
+        # Ensure full prose sentences never leak into search queries
+        bad_queries = build_search_queries({
+            "target_roles": "experience developing Python-based AI pipelines and backend services.",
+            "headline": "",
+            "skills": ["Python", "JavaScript", "TypeScript", "FastAPI"],
+        })
+        assert all(len(q.split()) <= 3 for q in bad_queries), bad_queries
+        assert "Python" in bad_queries, bad_queries
 
         # Zero-config resume-driven discovery queries, relevance filter & feed normalizers
         queries = build_search_queries(merged)
@@ -229,7 +247,7 @@ def main() -> None:
         assert len(_normalize_jobicy({"jobs": [{"url": "https://j.test/1", "jobTitle": "Py Dev", "companyName": "Co", "jobGeo": "Anywhere", "jobDescription": "<p>FastAPI</p>"}]})) == 1
         assert len(_normalize_arbeitnow({"data": [{"url": "https://a.test/1", "title": "Py Dev", "company_name": "Co", "location": "Bengaluru", "remote": False, "description": "Python", "tags": ["python"]}]})) == 1
         assert len(_normalize_remoteok([{"legal": "meta"}, {"url": "https://ok.test/1", "position": "Py Dev", "company": "Co", "description": "React Python", "tags": ["python"]}])) == 1
-        assert len(_normalize_themuse({"results": [{"refs": {"landing_page": "https://m.test/1"}, "name": "SDE", "company": {"name": "Co"}, "locations": [{"name": "Bangalore, India"}], "contents": "<p>Python</p>"}]})) == 1
+        assert len(_normalize_himalayas({"jobs": [{"applicationLink": "https://h.test/1", "title": "Py Dev", "companyName": "Co", "locationRestrictions": [], "description": "<p>Python</p>"}]})) == 1
         assert len(_normalize_wwr_rss(b"<rss><channel><item><title>Co: Python Dev</title><link>https://w.test/1</link><description>FastAPI</description></item></channel></rss>")) == 1
 
         print("ALL CORE SMOKE TESTS PASSED!")
@@ -237,6 +255,7 @@ def main() -> None:
         print(f"Parsed resume fields: {filled}")
         print(f"Seeded Q&A keys: {sorted(seed_keys)}")
         print(f"Auto search queries: {queries}")
+        print(f"Sanitized queries (from sentence): {bad_queries}")
 
 
 if __name__ == "__main__":

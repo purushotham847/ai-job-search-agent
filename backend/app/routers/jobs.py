@@ -314,7 +314,7 @@ def search_preview() -> dict[str, Any]:
             "Jobicy",
             "Arbeitnow",
             "RemoteOK",
-            "The Muse (Bangalore & Remote)",
+            "Himalayas",
             "We Work Remotely RSS",
         ],
         "custom_sources": custom_sources,

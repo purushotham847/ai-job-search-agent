@@ -72,16 +72,23 @@ if (-not (Test-Path $VenvPython)) {
     python -m venv $VenvDir
 }
 
-# Verify pip exists in case a previous venv creation was interrupted
-& $VenvPython -m pip --version 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
+# Verify pip exists in case a previous venv creation was interrupted.
+# Temporarily relax ErrorActionPreference so Windows PowerShell 5.1 does not throw on native stderr.
+$ErrorActionPreference = "Continue"
+& $VenvPython -m pip --version *> $null
+$pipExit = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+if ($pipExit -ne 0) {
     Write-Host "[1/4] Completing venv pip setup (ensurepip)..." -ForegroundColor Cyan
     & $VenvPython -m ensurepip --upgrade
 }
 
 # Verify core backend packages are installed (handles interrupted installs cleanly)
-& $VenvPython -c "import fastapi, uvicorn, reportlab, openpyxl" 2>$null
-if ($LASTEXITCODE -ne 0) {
+$ErrorActionPreference = "Continue"
+& $VenvPython -c "import fastapi, uvicorn, reportlab, openpyxl" *> $null
+$pkgExit = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+if ($pkgExit -ne 0) {
     Write-Host "[2/4] Installing backend dependencies..." -ForegroundColor Cyan
     & $VenvPython -m pip install -r (Join-Path $BackendDir "requirements.txt")
 }
